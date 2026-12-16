@@ -72,3 +72,30 @@ test('lector incremental respeta comillas, separadores, UTF8 y CRLF entre fragme
  const d=await globalThis.PurchaseCosts.parseFile(file);
  assert.equal([...d.products.values()][0].name,'Producto; "á"');assert.equal(d.quality.valid,1);
 });
+
+test('cada sucursal prioriza sus propias compras y la red excluye esa sucursal y GASCÓN',()=>{
+ const d=parse([header,line('A','02/01/2026','1','100,00'),line('B','20/01/2026','1','200,00','ALEM'),line('C','20/02/2026','1','300,00','MESA'),line('D','20/02/2026','3','1500,00','GUE'),line('E','20/02/2026','1','1,00','GASCON')].join('\n'));
+ const ref=(day,branch)=>PurchaseCosts.referenceCost(d,barcode('0123456789012'),day,branch);
+ assert.equal(ref('2026-01-25','ALEM').net,200);
+ assert.equal(ref('2026-02-21','ALEM').net,450);
+ assert.deepEqual(ref('2026-02-21','ALEM').branches,['GUE','MESA']);
+ assert.equal(ref('2026-02-21','MESA').net,300);
+ assert.equal(ref('2026-02-21','GUE').net,500);
+ assert.throws(()=>ref('2026-02-21','GASCON'));
+});
+test('consolidado suma importes y no promedia márgenes; conserva sucursal en detalle',()=>{
+ const d=parse([header,line('A','02/01/2026','1','100,00'),line('B','02/01/2026','1','500,00','ALEM'),line('C','12/01/2026','1','300,00','ALEM','1234567890123')].join('\n'));
+ const a=PurchaseCosts.compareSales(d,[report([sale('2026-01-03')])],{...opts,branch:'MESA'});
+ const b=PurchaseCosts.compareSales(d,[report([sale('2026-01-03',{cantidad:1})],{farmacia:'Farmacia Alem',accountId:'synthetic-alem'})],{...opts,branch:'ALEM',accountId:'synthetic-alem'});
+ const r=PurchaseCosts.consolidate([a,b]);assert.equal(r.reference.total.paid,a.reference.total.paid+b.reference.total.paid);
+ assert.equal(r.reference.total.margin,a.reference.total.margin+b.reference.total.margin);
+ assert.equal(r.reference.total.units,3);assert.equal(r.reference.labs.length,1);assert.equal(r.reference.products.length,2);
+ assert.deepEqual(r.reference.products.map(g=>g.branch),['MESA','ALEM']);
+ assert.equal(r.common.units,3);
+ assert.throws(()=>PurchaseCosts.matchSales(d,[report([sale('2026-01-03')])],{...opts,branch:'ALEM'}));
+});
+test('reconoce cuenta inequívoca, bloquea GASCÓN y exige asignación explícita de nombre no reconocido',()=>{
+ assert.equal(PurchaseCosts.accountBranch('Farmacia SAN Martín'),'S MARTIN');assert.equal(PurchaseCosts.accountBranch('Farmacia Gascón'),'GASCON');assert.equal(PurchaseCosts.accountBranch('Farmacia Desconocida'),null);
+ const d=costs(),r=report([sale('2026-01-03')],{farmacia:'Farmacia Desconocida'});assert.throws(()=>matchSales(d,[r],opts));
+ assert.equal(matchSales(d,[r],{...opts,accountName:'Farmacia Desconocida'}).total.matched,1);
+});
