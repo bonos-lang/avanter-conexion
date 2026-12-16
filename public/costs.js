@@ -1,41 +1,72 @@
 (()=>{
 'use strict';
-function csv(text){
-  const rows=[];let row=[],field='',quoted=false;
-  for(let i=0;i<text.length;i++){const c=text[i];if(quoted){if(c==='"'){if(text[i+1]==='"'){field+='"';i++;}else quoted=false;}else field+=c;}else if(c==='"'&&!field)quoted=true;else if(c===';'){row.push(field.trim());field='';}else if(c==='\n'||c==='\r'){if(c==='\r'&&text[i+1]==='\n')i++;row.push(field.trim());rows.push(row);row=[];field='';}else field+=c;}
-  if(quoted)throw Error('CSV con comillas sin cerrar.');
-  if(field||row.length){row.push(field.trim());rows.push(row);}return rows;
+// Incremental CSV reader: retains only one row, even when quoted fields span chunks.
+function csvReader(onRow){
+ let row=[],field='',quoted=false,pendingQuote=false,skipLF=false,first=true;
+ const push=()=>{row.push(field.trim());field='';};
+ const emit=()=>{push();onRow(row);row=[];};
+ return {write(text){
+  for(let i=0;i<text.length;i++){
+   const c=text[i];if(first){first=false;if(c==='\uFEFF')continue;}
+   if(skipLF){skipLF=false;if(c==='\n')continue;}
+   if(pendingQuote){pendingQuote=false;if(c==='"'){field+='"';continue;}quoted=false;}
+   if(quoted){if(c==='"')pendingQuote=true;else field+=c;continue;}
+   if(c==='"'&&!field)quoted=true;else if(c===';')push();else if(c==='\n'||c==='\r'){emit();skipLF=c==='\r';}else field+=c;
+  }
+ },finish(){if(pendingQuote){pendingQuote=false;quoted=false;}if(quoted)throw Error('CSV con comillas sin cerrar.');if(field||row.length)emit();}};
 }
 function number(value){const s=String(value??'').trim().replace(/^\$\s*/,'');if(!/^-?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d+)?$/.test(s))return NaN;return Number(s.replace(/\./g,'').replace(',','.'));}
 function date(value){const m=/^(\d{2})\/(\d{2})\/(2026)$/.exec(value);if(!m)return '';const s=m[3]+'-'+m[2]+'-'+m[1],d=new Date(s+'T00:00:00Z');return Number.isFinite(+d)&&d.toISOString().slice(0,10)===s?s:'';}
 function barcode(raw){return /^\d{8,14}$/.test(raw)?raw.padStart(14,'0'):'';}
-function parse(text){
- const rows=csv(text.replace(/^\uFEFF/,'')),header=rows.shift()||[],fields=['Codificacion','TipoValor','FechaEmision','Nodo','Item','Troquel/Reg.Med','Fabricante','Cantidad','Importe Cobertura'],idx=Object.fromEntries(fields.map(x=>[x,header.indexOf(x)]));
- if(fields.some(x=>idx[x]<0))throw Error('El archivo no tiene las columnas del reporte de compras.');
- const quality={valid:0,nonPositive:0,invalidQuantity:0,invalidAmount:0,invalidCode:0,ignored:0,empty:0},products=new Map();let doc=null,min='',max='';
- for(const row of rows){
-  if(row.every(x=>!x))continue;
-  const get=k=>row[idx[k]]||'';
-  if(get('Codificacion')||get('TipoValor')||get('Nodo')||get('FechaEmision'))doc={mesa:get('Nodo').toUpperCase()==='MESA'&&get('TipoValor').toUpperCase()==='FACTURA DE COMPRA POS',date:date(get('FechaEmision'))};
-  if(!get('Item')){quality.empty++;continue;}
-  if(!doc?.mesa||!doc.date){quality.ignored++;continue;}
-  const qty=number(get('Cantidad'));if(!Number.isFinite(qty)){quality.invalidQuantity++;continue;}if(qty<=0){quality.nonPositive++;continue;}
-  const cents=Math.round(number(get('Importe Cobertura'))*100);if(!Number.isSafeInteger(cents)||cents<=0){quality.invalidAmount++;continue;}
-  const code=barcode(get('Troquel/Reg.Med'));if(!code){quality.invalidCode++;continue;}
-  quality.valid++;if(!min||doc.date<min)min=doc.date;if(doc.date>max)max=doc.date;
-  let p=products.get(code);if(!p){p={code,displayCode:get('Troquel/Reg.Med'),name:get('Item'),lab:get('Fabricante'),labelDate:doc.date,days:new Map()};products.set(code,p);}
+const activeBranches=new Set(['MESA','ALEM','ALVA','CARRE','DIAGONAL','GUE','JBJ','MRL','ORTEGA','RIMATU','S MARTIN']);
+const branchName=x=>String(x||'').trim().toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'');
+function importer(){
+ const quality={valid:0,nonPositive:0,invalidQuantity:0,invalidAmount:0,invalidCode:0,ignored:0,empty:0,gascon:0},products=new Map(),network=new Map(),branches=new Set(),allQuality={...quality};let doc=null,min='',max='',idx=null;
+ const fields=['Codificacion','TipoValor','FechaEmision','Nodo','Item','Troquel/Reg.Med','Fabricante','Cantidad','Importe Cobertura'];
+ function add(map,code,row,get,qty,cents){
+  let p=map.get(code);if(!p){p={code,displayCode:get('Troquel/Reg.Med'),name:get('Item'),lab:get('Fabricante'),labelDate:doc.date,days:new Map()};map.set(code,p);}
   if(doc.date>=p.labelDate){p.name=get('Item');p.lab=get('Fabricante');p.labelDate=doc.date;}
-  const day=p.days.get(doc.date)||{qty:0,cents:0};day.qty+=qty;day.cents+=cents;p.days.set(doc.date,day);
+  const day=p.days.get(doc.date)||{qty:0,cents:0,branches:new Set()};day.qty+=qty;day.cents+=cents;day.branches.add(doc.branch);p.days.set(doc.date,day);
  }
- for(const p of products.values())p.days=[...p.days].sort(([a],[b])=>a.localeCompare(b));
- return {products,quality,min,max};
+ const parser=csvReader(row=>{
+  if(!idx){idx=Object.fromEntries(fields.map(x=>[x,row.indexOf(x)]));if(fields.some(x=>idx[x]<0))throw Error('El archivo no tiene las columnas del reporte de compras.');return;}
+  if(row.every(x=>!x))return;
+  const get=k=>row[idx[k]]||'';
+  if(get('Codificacion')||get('TipoValor')||get('Nodo')||get('FechaEmision'))doc={branch:branchName(get('Nodo')),type:get('TipoValor').toUpperCase(),date:date(get('FechaEmision'))};
+  const own=doc?.branch==='MESA',stat=k=>{allQuality[k]++;if(own)quality[k]++;};
+  if(doc?.branch==='GASCON'){allQuality.gascon++;return;}
+  if(!get('Item')){stat('empty');return;}
+  if(!activeBranches.has(doc?.branch)||doc.type!=='FACTURA DE COMPRA POS'||!doc.date){stat('ignored');return;}
+  const qty=number(get('Cantidad'));if(!Number.isFinite(qty)){stat('invalidQuantity');return;}if(qty<=0){stat('nonPositive');return;}
+  const cents=Math.round(number(get('Importe Cobertura'))*100);if(!Number.isSafeInteger(cents)||cents<=0){stat('invalidAmount');return;}
+  const code=barcode(get('Troquel/Reg.Med'));if(!code){stat('invalidCode');return;}
+  stat('valid');branches.add(doc.branch);if(!min||doc.date<min)min=doc.date;if(doc.date>max)max=doc.date;
+  add(own?products:network,code,row,get,qty,cents);
+ });
+ return {write:parser.write,finish(){parser.finish();if(!idx)throw Error('CSV vacío.');for(const map of [products,network])for(const p of map.values())p.days=[...p.days].sort(([a],[b])=>a.localeCompare(b));return {products,network,quality,allQuality,branches,min,max};}};
 }
-function asOf(product,cutoff){let units=0,cents=0,last=null;for(const [date,day] of product.days){if(date>cutoff)break;units+=day.qty;cents+=day.cents;last={date,net:day.cents/100/day.qty,gross:day.cents/100/day.qty*1.21};}return last?{...last,units,weightedNet:cents/100/units,weightedGross:cents/100/units*1.21}:null;}
+function parse(text){const p=importer();p.write(text);return p.finish();}
+async function parseFile(file,onProgress=()=>{},cancel=()=>false){
+ const p=importer(),reader=file.stream().getReader(),decoder=new TextDecoder();let read=0,last=0;
+ try{while(true){if(cancel())throw Error('Importación cancelada.');const {done,value}=await reader.read();if(done)break;p.write(decoder.decode(value,{stream:true}));read+=value.byteLength;if(read-last>=2*1024*1024){last=read;onProgress(read/file.size);await new Promise(r=>setTimeout(r,0));}}p.write(decoder.decode());return p.finish();}finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+function asOf(product,cutoff){if(!product)return null;let units=0,cents=0,last=null;for(const [date,day] of product.days){if(date>cutoff)break;units+=day.qty;cents+=day.cents;last={date,net:day.cents/100/day.qty,gross:day.cents/100/day.qty*1.21,branches:[...day.branches].sort(),dayQty:day.qty,dayCents:day.cents};}return last?{...last,units,weightedNet:cents/100/units,weightedGross:cents/100/units*1.21}:null;}
+const ageAt=(date,cutoff)=>(Date.parse(cutoff)-Date.parse(date))/86400000;
+function referenceCost(data,code,cutoff){
+ const own=asOf(data.products.get(code),cutoff),other=asOf(data.network.get(code),cutoff);
+ if(own&&ageAt(own.date,cutoff)<=30)return {...own,source:'MESA reciente'};
+ if(other&&ageAt(other.date,cutoff)<=30)return {...other,source:'Red reciente'};
+ const newest=(!own||other&&other.date>own.date)?other:own;
+ if(!newest)return null;
+ let result=newest;
+ if(own&&other&&own.date===other.date){const q=own.dayQty+other.dayQty,c=own.dayCents+other.dayCents;result={...own,dayQty:q,dayCents:c,net:c/100/q,gross:c/100/q*1.21,branches:[...own.branches,...other.branches].sort()};}
+ return {...result,source:ageAt(result.date,cutoff)<=60?'Referencia 31–60 d':'Referencia >60 d'};
+}
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const cents=v=>Math.round(v*100)/100;
-const blank=()=>({movements:0,units:0,matched:0,matchedUnits:0,complete:0,completeUnits:0,unknownCode:0,unknownProduct:0,noPrior:0,old:0,ageUnits:0,maxAge:0,estimatedCost:0,comparableCost:0,gross:0,discount:0,paid:0,refund:0,adjustedCost:0,margin:0,excluded:0,refundOverDiscount:0,negativeCost:0,zeroPaid:0,rateMismatch:0});
+const blank=()=>({movements:0,units:0,matched:0,matchedUnits:0,complete:0,completeUnits:0,unknownCode:0,unknownProduct:0,noPrior:0,old:0,ageUnits:0,maxAge:0,ownRecent:0,networkRecent:0,medium:0,stale:0,estimatedCost:0,comparableCost:0,gross:0,discount:0,paid:0,refund:0,adjustedCost:0,margin:0,excluded:0,refundOverDiscount:0,negativeCost:0,zeroPaid:0,rateMismatch:0});
 function mesaName(name){return /\bMESA\b/i.test(String(name||''));}
-function matchSales(data,reports,{accountId,from,to}){
+function matchSales(data,reports,{accountId,from,to,mode='own'}){
  if(!accountId||accountId==='todos'||!/^2026-\d{2}-\d{2}$/.test(from)||!/^2026-\d{2}-\d{2}$/.test(to)||from>to||to>data.max)throw Error('Rango de cruce no válido.');
  const total=blank(),byLab=new Map(),byProduct=new Map(),seen=new Set();
  for(const report of reports){
@@ -51,7 +82,7 @@ function matchSales(data,reports,{accountId,from,to}){
    const productKey=JSON.stringify([report.laboratorio,code||raw||name]);
    if(!byLab.has(report.laboratorio))byLab.set(report.laboratorio,{...blank(),name:lab});
    if(!byProduct.has(productKey))byProduct.set(productKey,{...blank(),name,lab,code:raw,details:[]});
-   const gs=[total,byLab.get(report.laboratorio),byProduct.get(productKey)],product=code&&data.products.get(code),cost=product&&asOf(product,m.fecha);
+   const gs=[total,byLab.get(report.laboratorio),byProduct.get(productKey)],product=code&&(data.products.get(code)||(mode==='reference'&&data.network.get(code))),cost=code&&(mode==='reference'?referenceCost(data,code,m.fecha):asOf(data.products.get(code),m.fecha));
    const gross=finite(m.pvp)&&m.pvp>0?cents(m.pvp*m.cantidad):null;
    const discount=gross!==null&&finite(m.descuento)&&m.descuento>=0&&m.descuento<=gross?cents(m.descuento):null;
    const paid=discount===null?null:cents(gross-discount);
@@ -62,22 +93,28 @@ function matchSales(data,reports,{accountId,from,to}){
    const flags=[];
    for(const g of gs){g.movements++;g.units+=m.cantidad;if(rateMismatch)g.rateMismatch++;}
    if(!cost){const k=!code?'unknownCode':!product?'unknownProduct':'noPrior';for(const g of gs)g[k]++;flags.push(!code?'Código inválido':!product?'Sin compras válidas':'Sin compra previa');}
-   else for(const g of gs){g.matched++;g.matchedUnits+=m.cantidad;g.estimatedCost=cents(g.estimatedCost+amount);g.ageUnits+=age*m.cantidad;g.maxAge=Math.max(g.maxAge,age);if(age>30)g.old++;}
+   else for(const g of gs){g.matched++;g.matchedUnits+=m.cantidad;g.estimatedCost=cents(g.estimatedCost+amount);g.ageUnits+=age*m.cantidad;g.maxAge=Math.max(g.maxAge,age);if(age>30)g.old++;if(mode==='reference'){const k=cost.source==='MESA reciente'?'ownRecent':cost.source==='Red reciente'?'networkRecent':age<=60?'medium':'stale';g[k]++;}}
    if(paid===null)flags.push('PVP o descuento inválido');if(refund===null)flags.push('Reintegro no válido');
    if(age!==null&&age>30)flags.push('Costo de más de 30 días');if(rateMismatch)flags.push('Descuento no concuerda con tasa');
    if(valid){
     for(const g of gs){g.complete++;g.completeUnits+=m.cantidad;for(const [k,v] of Object.entries({comparableCost:amount,gross,discount,paid,refund,adjustedCost:adjusted,margin}))g[k]=cents(g[k]+v);if(refund>discount)g.refundOverDiscount++;if(adjusted<0)g.negativeCost++;if(paid===0)g.zeroPaid++;}
     if(refund>discount)flags.push('Reintegro mayor al descuento');if(adjusted<0)flags.push('Costo ajustado negativo');if(paid===0)flags.push('Pago del cliente cero');
    }
-   byProduct.get(productKey).details.push({date:m.fecha,units:m.cantidad,pvp:finite(m.pvp)&&m.pvp>0?m.pvp:null,gross,discount,paid,refund,amount,adjusted,margin,age,costDate:cost?.date||null,flags});
+   byProduct.get(productKey).details.push({date:m.fecha,units:m.cantidad,pvp:finite(m.pvp)&&m.pvp>0?m.pvp:null,gross,discount,paid,refund,amount,adjusted,margin,age,costDate:cost?.date||null,source:cost?.source|| (cost?'MESA histórico':'—'),branches:cost?.branches||[],flags});
   }
  }
  return {total,labs:[...byLab.values()],products:[...byProduct.values()]};
 }
-globalThis.PurchaseCosts={parse,asOf,barcode,matchSales,mesaName};
+function compareSales(data,reports,opts){
+ const own=matchSales(data,reports,opts),reference=matchSales(data,reports,{...opts,mode:'reference'});
+ const common={units:0,movements:0,paid:0,ownMargin:0,referenceMargin:0};
+ own.products.forEach((p,i)=>p.details.forEach((m,j)=>{const r=reference.products[i].details[j];if(m.margin===null||r.margin===null)return;common.units+=m.units;common.movements++;common.paid=cents(common.paid+m.paid);common.ownMargin=cents(common.ownMargin+m.margin);common.referenceMargin=cents(common.referenceMargin+r.margin);}));
+ return {own,reference,common};
+}
+globalThis.PurchaseCosts={parse,parseFile,asOf,barcode,referenceCost,matchSales,compareSales,mesaName};
 if(typeof document==='undefined')return;
 const e=id=>document.getElementById(id),money=value=>value.toLocaleString('es-AR',{style:'currency',currency:'ARS'}),num=value=>value.toLocaleString('es-AR');
-let data=null,offset=0,version=0,matchVersion=0,matchResult=null,matchOffset=0,detailProduct=null,detailOffset=0;const page=100;
+let comparison=null;let data=null,offset=0,version=0,matchVersion=0,matchResult=null,matchOffset=0,detailProduct=null,detailOffset=0;const page=100;
 function render(){
  const tbody=e('costs-rows');tbody.replaceChildren();if(!data)return;
  const q=e('costs-search').value.trim().toLocaleLowerCase('es-AR'),cutoff=e('costs-date').value;
@@ -90,14 +127,14 @@ function render(){
 function reset(){clearMatch();e('cost-match-account').replaceChildren();e('cost-match-month').replaceChildren();e('cost-match-search').value='';e('cost-match-filter').value='all';version++;data=null;offset=0;e('costs-file').value='';e('costs-search').value='';e('costs-date').value='';e('costs-data').hidden=true;e('costs-status').textContent='';e('costs-rows').replaceChildren();e('costs-quality').textContent='';e('costs-count').textContent='';}
 e('costs-file').addEventListener('change',async()=>{
  const file=e('costs-file').files[0];if(!file)return;clearMatch();const v=++version;data=null;e('costs-data').hidden=true;e('costs-rows').replaceChildren();e('costs-status').textContent='Leyendo archivo en este navegador…';
- try{if(file.size>40*1024*1024)throw Error('El archivo supera el límite de 40 MB.');const parsed=parse(await file.text());if(v!==version)return;if(!parsed.products.size)throw Error('No hay compras válidas de MESA en 2026.');data=parsed;offset=0;e('costs-date').min=data.min;e('costs-date').max=data.max;e('costs-date').value=data.max;const q=data.quality;e('costs-quality').textContent=['Líneas válidas: '+num(q.valid),'Cantidad ≤ 0: '+num(q.nonPositive),'Cantidad inválida: '+num(q.invalidQuantity),'Importe no positivo o inválido: '+num(q.invalidAmount),'Código no válido: '+num(q.invalidCode),'Fuera de alcance: '+num(q.ignored),'Sin producto: '+num(q.empty)].join(' · ');e('costs-status').textContent='Compras de MESA: '+data.min+' a '+data.max+'. '+num(data.products.size)+' códigos válidos.';e('costs-data').hidden=false;setupMatch();render();}
+ try{if(file.size>300*1024*1024)throw Error('El archivo supera el límite de 300 MB.');const parsed=await parseFile(file,p=>{if(v===version)e('costs-status').textContent='Leyendo archivo localmente… '+Math.round(p*100)+'%';},()=>v!==version);if(v!==version)return;if(!parsed.products.size)throw Error('No hay compras válidas de MESA en 2026.');data=parsed;offset=0;e('costs-date').min=data.min;e('costs-date').max=data.max;e('costs-date').value=data.max;const q=data.allQuality;e('costs-quality').textContent=['Líneas válidas: '+num(q.valid),'Cantidad ≤ 0: '+num(q.nonPositive),'Cantidad inválida: '+num(q.invalidQuantity),'Importe no positivo o inválido: '+num(q.invalidAmount),'Código no válido: '+num(q.invalidCode),'Fuera de alcance: '+num(q.ignored),'Sin producto: '+num(q.empty),'GASCÓN excluido: '+num(q.gascon)].join(' · ');e('costs-status').textContent='Compras de '+num(data.branches.size)+' sucursales activas: '+data.min+' a '+data.max+'. '+num(new Set([...data.products.keys(),...data.network.keys()]).size)+' códigos válidos. GASCÓN excluido.';e('costs-data').hidden=false;setupMatch();render();}
  catch(err){if(v===version)e('costs-status').textContent=err.message;}
 });
 for(const id of ['costs-search','costs-date'])e(id).addEventListener('input',()=>{offset=0;render();});
 e('costs-prev').addEventListener('click',()=>{offset=Math.max(0,offset-page);render();});e('costs-next').addEventListener('click',()=>{offset+=page;render();});e('costs-clear').addEventListener('click',reset);
 const ratio=(a,b)=>b>0?(100*a/b).toLocaleString('es-AR',{maximumFractionDigits:1})+'%':'—';
 const safeMoney=(v,show)=>show?money(v):'—';
-function clearMatch(){matchVersion++;matchResult=null;matchOffset=0;e('cost-match-output').hidden=true;e('cost-match-status').textContent='';e('cost-match-summary').textContent='';e('cost-match-labs').replaceChildren();e('cost-match-products').replaceChildren();e('cost-match-run').disabled=false;detailProduct=null;detailOffset=0;e('cost-match-detail').hidden=true;e('cost-match-detail-rows').replaceChildren();e('cost-match-detail-title').textContent='';e('cost-match-detail-count').textContent='';e('cost-match-copy-status').textContent='';for(const id of ['cost-kpi-paid','cost-kpi-purchase','cost-kpi-refund','cost-kpi-adjusted','cost-kpi-margin','cost-kpi-margin-rate','cost-kpi-coverage'])e(id).textContent='';}
+function clearMatch(){matchVersion++;comparison=null;matchResult=null;matchOffset=0;e('cost-match-output').hidden=true;e('cost-match-status').textContent='';e('cost-match-summary').textContent='';e('cost-match-labs').replaceChildren();e('cost-match-products').replaceChildren();e('cost-match-run').disabled=false;detailProduct=null;detailOffset=0;e('cost-match-detail').hidden=true;e('cost-match-detail-rows').replaceChildren();e('cost-match-detail-title').textContent='';e('cost-match-detail-count').textContent='';e('cost-match-copy-status').textContent='';for(const id of ['cost-kpi-paid','cost-kpi-purchase','cost-kpi-refund','cost-kpi-adjusted','cost-kpi-margin','cost-kpi-margin-rate','cost-kpi-coverage'])e(id).textContent='';}
 function setupMatch(){
  clearMatch();e('cost-match-search').value='';e('cost-match-filter').value='all';const select=e('cost-match-account');select.replaceChildren(new Option('Elegir cuenta MESA',''));
  const candidates=accounts.filter(a=>mesaName(a.name));for(const a of candidates)select.add(new Option(a.name,a.id));if(candidates.length===1)select.value=candidates[0].id;
@@ -112,7 +149,7 @@ const moneyOrDash=v=>v===null?'—':money(v);
 function status(g){const out=[];if(g.complete<g.movements)out.push('Datos parciales');if(g.old)out.push(g.old+' costo >30 d');if(g.refundOverDiscount)out.push(g.refundOverDiscount+' NC > dcto.');if(g.negativeCost)out.push(g.negativeCost+' costo negativo');if(g.zeroPaid)out.push(g.zeroPaid+' pago cero');if(g.rateMismatch)out.push(g.rateMismatch+' tasa discordante');return out.join(' · ')||'—';}
 function renderDetail(){
  if(!detailProduct)return;const d=detailProduct.details;e('cost-match-detail').hidden=false;e('cost-match-detail-title').textContent='Movimientos · '+detailProduct.name.trim()+' · '+detailProduct.lab;
- e('cost-match-detail-rows').replaceChildren();for(const m of [...d].sort((a,b)=>a.date.localeCompare(b.date)).slice(detailOffset,detailOffset+page))addRow(e('cost-match-detail-rows'),[m.date,num(m.units),moneyOrDash(m.pvp),moneyOrDash(m.gross),m.gross!==null&&m.discount!==null?ratio(m.discount,m.gross):'—',moneyOrDash(m.discount),moneyOrDash(m.paid),moneyOrDash(m.amount),moneyOrDash(m.refund),m.discount!==null&&m.refund!==null?ratio(m.refund,m.discount):'—',moneyOrDash(m.adjusted),moneyOrDash(m.margin),m.margin!==null&&m.paid!==null?ratio(m.margin,m.paid):'—',m.costDate||'—',m.age!==null?fmtDays(m.age):'—',m.flags.join(' · ')||'—'],1);
+ e('cost-match-detail-rows').replaceChildren();for(const m of [...d].sort((a,b)=>a.date.localeCompare(b.date)).slice(detailOffset,detailOffset+page))addRow(e('cost-match-detail-rows'),[m.date,num(m.units),moneyOrDash(m.pvp),moneyOrDash(m.gross),m.gross!==null&&m.discount!==null?ratio(m.discount,m.gross):'—',moneyOrDash(m.discount),moneyOrDash(m.paid),moneyOrDash(m.amount),moneyOrDash(m.refund),m.discount!==null&&m.refund!==null?ratio(m.refund,m.discount):'—',moneyOrDash(m.adjusted),moneyOrDash(m.margin),m.margin!==null&&m.paid!==null?ratio(m.margin,m.paid):'—',m.costDate||'—',m.age!==null?fmtDays(m.age):'—',m.source,m.branches.join(', ')||'—',m.flags.join(' · ')||'—'],1);
  e('cost-match-detail-count').textContent=num(detailOffset+1)+'–'+num(Math.min(detailOffset+page,d.length))+' de '+num(d.length)+' movimientos';
  e('cost-match-detail-prev').disabled=detailOffset===0;e('cost-match-detail-next').disabled=detailOffset+page>=d.length;
 }
@@ -125,6 +162,13 @@ function renderMatch(){
  e('cost-kpi-margin-rate').textContent=t.complete?ratio(t.margin,t.paid):'—';
  e('cost-kpi-coverage').textContent=ratio(t.completeUnits,t.units)+' de unidades comparables';
  e('cost-match-summary').textContent=['Movimientos positivos: '+num(t.movements),'Unidades con costo: '+num(t.matchedUnits)+' de '+num(t.units)+' ('+ratio(t.matchedUnits,t.units)+')','Movimientos con costo: '+num(t.matched)+' de '+num(t.movements)+' ('+ratio(t.matched,t.movements)+')','Sin código válido: '+num(t.unknownCode),'Código no comprado: '+num(t.unknownProduct),'Sin compra en o antes de la fecha: '+num(t.noPrior),'Costo con más de 30 días: '+num(t.old),'Movimientos no positivos excluidos: '+num(t.excluded),'Con datos completos para margen: '+num(t.complete)+' de '+num(t.matched),'Unidades comparables: '+num(t.completeUnits)+' de '+num(t.units)+' ('+ratio(t.completeUnits,t.units)+')','Precio de venta real: '+safeMoney(t.paid,t.complete>0),'Costo compra comparable: '+safeMoney(t.comparableCost,t.complete>0),'Reintegro informado: '+safeMoney(t.refund,t.complete>0),'Costo real estimado: '+safeMoney(t.adjustedCost,t.complete>0),'Ganancia comercial estimada: '+safeMoney(t.margin,t.complete>0)+' ('+ratio(t.margin,t.paid)+')','Reintegros mayores al descuento: '+num(t.refundOverDiscount),'Costo ajustado negativo: '+num(t.negativeCost),'Pago cero: '+num(t.zeroPaid),'Tasa discordante: '+num(t.rateMismatch)].join(' · ');
+ if(comparison){
+  const a=comparison.own.total,b=comparison.reference.total,c=comparison.common;
+  e('cost-comparison-rows').replaceChildren();
+  for(const [label,g] of [['MESA histórico',a],['Referencia priorizada',b]])addRow(e('cost-comparison-rows'),[label,num(g.matchedUnits)+' / '+num(g.units),ratio(g.matchedUnits,g.units),num(g.completeUnits),num(g.old),safeMoney(g.comparableCost,g.complete>0),safeMoney(g.margin,g.complete>0),ratio(g.margin,g.paid)],1);
+  e('cost-common').textContent='Misma base comparable: '+num(c.units)+' unidades · margen histórico '+ratio(c.ownMargin,c.paid)+' · margen referencia '+ratio(c.referenceMargin,c.paid)+' · diferencia de ganancia '+safeMoney(c.referenceMargin-c.ownMargin,c.movements>0)+'.';
+  e('cost-sources').textContent='Referencia por movimiento: MESA ≤30 d '+num(b.ownRecent)+' · Red ≤30 d '+num(b.networkRecent)+' · 31–60 d '+num(b.medium)+' · >60 d '+num(b.stale)+'.';
+ }
  e('cost-match-labs').replaceChildren();for(const g of [...matchResult.labs].sort((a,b)=>b.units-a.units))addRow(e('cost-match-labs'),[g.name,...values(g)],1);
  const q=e('cost-match-search').value.trim().toLowerCase(),mode=e('cost-match-filter').value,threshold=Number(e('cost-match-threshold').value||50);
  const rows=matchResult.products.filter(g=>(!q||[g.name,g.lab,g.code].some(v=>v.toLowerCase().includes(q)))&&(mode==='all'||mode==='missing'&&g.matched<g.movements||mode==='incomplete'&&g.complete<g.movements||mode==='old'&&g.old>0||mode==='anomaly'&&(g.refundOverDiscount||g.negativeCost||g.zeroPaid||g.rateMismatch)||mode==='high'&&g.paid>0&&100*g.margin/g.paid>=threshold||mode==='loss'&&g.complete>0&&g.margin<0)).sort((a,b)=>mode==='loss'?a.margin-b.margin:mode==='high'?b.margin/b.paid-a.margin/a.paid:b.units-a.units);
@@ -149,19 +193,20 @@ async function runMatch(){
    if(token!==matchVersion)return;if(!Array.isArray(response.laboratorios))throw Error('Respuesta de historial inválida.');
    if(!response.laboratorios.length)missing.push(month);else reports.push(...response.laboratorios);
   }
-  matchResult=matchSales(source,reports,{accountId,from,to});
+  comparison=compareSales(source,reports,{accountId,from,to});e('cost-match-mode').value='reference';matchResult=comparison.reference;
   e('cost-match-status').textContent='Período analizado: '+from+' → '+to+'. '+num(reports.length)+' historiales laboratorio/mes.'+(missing.length?' Sin historial: '+missing.join(', ')+'.':'')+' Solo ventas registradas en Avanter; la presencia de datos no certifica que el historial sea completo.';
   e('cost-match-output').hidden=false;renderMatch();
  }catch(err){if(token===matchVersion)e('cost-match-status').textContent='No se completó el cruce: '+err.message;}
  finally{if(token===matchVersion)e('cost-match-run').disabled=false;}
 }
+e('cost-match-mode').addEventListener('change',()=>{if(!comparison)return;matchResult=comparison[e('cost-match-mode').value];matchOffset=0;detailProduct=null;e('cost-match-detail').hidden=true;renderMatch();});
 for(const id of ['cost-match-account','cost-match-month'])e(id).addEventListener('change',clearMatch);
 for(const id of ['cost-match-search','cost-match-filter','cost-match-threshold'])e(id).addEventListener('input',()=>{matchOffset=0;renderMatch();});
 e('cost-match-prev').addEventListener('click',()=>{matchOffset=Math.max(0,matchOffset-page);renderMatch();});e('cost-match-next').addEventListener('click',()=>{matchOffset+=page;renderMatch();});e('cost-match-run').addEventListener('click',runMatch);
 e('cost-match-detail-prev').addEventListener('click',()=>{detailOffset=Math.max(0,detailOffset-page);renderDetail();});
 e('cost-match-detail-next').addEventListener('click',()=>{detailOffset+=page;renderDetail();});
 e('cost-match-detail-close').addEventListener('click',()=>{detailProduct=null;e('cost-match-detail').hidden=true;e('cost-match-detail-rows').replaceChildren();});
-e('cost-match-copy').addEventListener('click',async()=>{if(!matchResult)return;const t=matchResult.total;const report=['Rentabilidad MESA · '+e('cost-match-status').textContent,e('cost-match-summary').textContent,'Por laboratorio (solo movimientos completos):',...matchResult.labs.map(g=>[g.name,'unidades '+num(g.units),'comparables '+num(g.completeUnits),'PVP total '+safeMoney(g.gross,g.complete>0),'descuento '+safeMoney(g.discount,g.complete>0),'venta real '+safeMoney(g.paid,g.complete>0),'costo compra '+safeMoney(g.comparableCost,g.complete>0),'reintegro '+safeMoney(g.refund,g.complete>0),'costo real '+safeMoney(g.adjustedCost,g.complete>0),'ganancia '+safeMoney(g.margin,g.complete>0),'margen '+ratio(g.margin,g.paid),'cobertura descuento '+ratio(g.refund,g.discount),'edad máxima '+(g.matchedUnits?fmtDays(g.maxAge):'—'),status(g)].join(' | '))].join('\n');
+e('cost-match-copy').addEventListener('click',async()=>{if(!matchResult)return;const t=matchResult.total;const report=['Rentabilidad MESA · '+e('cost-match-status').textContent,'Vista: '+e('cost-match-mode').selectedOptions[0].textContent,...(comparison?['Histórico: '+ratio(comparison.own.total.margin,comparison.own.total.paid)+' · cobertura '+ratio(comparison.own.total.matchedUnits,comparison.own.total.units)+' · costos >30 d '+num(comparison.own.total.old),'Referencia: '+ratio(comparison.reference.total.margin,comparison.reference.total.paid)+' · cobertura '+ratio(comparison.reference.total.matchedUnits,comparison.reference.total.units)+' · costos >30 d '+num(comparison.reference.total.old),e('cost-common').textContent,e('cost-sources').textContent]:[]),e('cost-match-summary').textContent,'Por laboratorio (solo movimientos completos):',...matchResult.labs.map(g=>[g.name,'unidades '+num(g.units),'comparables '+num(g.completeUnits),'PVP total '+safeMoney(g.gross,g.complete>0),'descuento '+safeMoney(g.discount,g.complete>0),'venta real '+safeMoney(g.paid,g.complete>0),'costo compra '+safeMoney(g.comparableCost,g.complete>0),'reintegro '+safeMoney(g.refund,g.complete>0),'costo real '+safeMoney(g.adjustedCost,g.complete>0),'ganancia '+safeMoney(g.margin,g.complete>0),'margen '+ratio(g.margin,g.paid),'cobertura descuento '+ratio(g.refund,g.discount),'edad máxima '+(g.matchedUnits?fmtDays(g.maxAge):'—'),status(g)].join(' | '))].join('\n');
 try{await navigator.clipboard.writeText(report);e('cost-match-copy-status').textContent='Resumen copiado.';}catch{e('cost-match-copy-status').textContent='No se pudo copiar. Podés seleccionar el resumen y copiarlo manualmente.';}});
 window.PurchaseCostsUI={reset};
 })();

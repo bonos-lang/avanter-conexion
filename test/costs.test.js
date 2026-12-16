@@ -47,3 +47,28 @@ test('identifica antigüedad, costos ajustados negativos, pago cero y discordanc
  const r=matchSales(d,[report([sale('2026-02-15',{descuento:2000,reembolsoConIva:2500,porcentajeDescuento:10})],{mes:'2026-02'})],{...opts,to:'2026-02-15'});
  const t=r.total;assert.equal(t.old,1);assert.equal(t.maxAge,44);assert.equal(t.refundOverDiscount,1);assert.equal(t.negativeCost,1);assert.equal(t.zeroPaid,1);assert.equal(t.rateMismatch,1);assert.equal(t.paid,0);assert.equal(t.adjustedCost,-1290);assert.equal(t.margin,1290);
 });
+
+test('referencia jerárquica: prioriza MESA reciente, después red reciente y último costo previo',()=>{
+ const d=parse([header,line('A','02/01/2026','1','100,00'),line('B','20/01/2026','1','400,00','ALEM'),line('C','15/02/2026','1','500,00','ALVA'),line('D','15/02/2026','3','2100,00','GUE'),line('E','16/02/2026','1','1,00','GASCÓN'),line('F','17/02/2026','0','1,00','ALEM'),line('G','18/02/2026','1','1,00','OTRA')].join('\n'));
+ const code=barcode('0123456789012'),ref=date=>globalThis.PurchaseCosts.referenceCost(d,code,date);
+ assert.equal(ref('2026-01-01'),null);
+ assert.equal(ref('2026-01-25').net,100);
+ assert.equal(ref('2026-02-14').net,400);
+ assert.equal(ref('2026-02-18').net,650);
+ assert.deepEqual(ref('2026-02-18').branches,['ALVA','GUE']);
+ assert.equal(ref('2026-04-01').source,'Referencia 31–60 d');
+ assert.equal(ref('2026-05-01').source,'Referencia >60 d');
+ assert.equal(d.allQuality.gascon,1);
+ assert.equal(d.allQuality.valid,4);
+});
+test('comparación usa misma población y recupera productos sin compras propias',()=>{
+ const d=parse([header,line('A','02/01/2026','1','100,00'),line('B','15/02/2026','1','200,00','ALEM'),line('C','15/02/2026','1','300,00','ALVA','1234567890123')].join('\n'));
+ const r=globalThis.PurchaseCosts.compareSales(d,[report([sale('2026-02-15'),sale('2026-02-15',{codigo:'1234567890123'})],{mes:'2026-02'})],{...opts,to:'2026-02-15'});
+ assert.equal(r.own.total.matched,1);assert.equal(r.reference.total.matched,2);assert.equal(r.common.units,2);assert.equal(r.common.referenceMargin-r.common.ownMargin,-242);assert.equal(r.reference.total.networkRecent,2);
+});
+test('lector incremental respeta comillas, separadores, UTF8 y CRLF entre fragmentos',async()=>{
+ const csv=header+'\r\n'+line('A','02/01/2026','2','1.000,00').replace('Producto; ejemplo','Producto; ""á""')+'\r\n';
+ const bytes=new TextEncoder().encode(csv),file={size:bytes.length,stream:()=>new ReadableStream({start(c){for(const b of bytes)c.enqueue(Uint8Array.of(b));c.close();}})};
+ const d=await globalThis.PurchaseCosts.parseFile(file);
+ assert.equal([...d.products.values()][0].name,'Producto; "á"');assert.equal(d.quality.valid,1);
+});
