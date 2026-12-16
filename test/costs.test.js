@@ -22,11 +22,11 @@ const opts={accountId:'synthetic-mesa',from:'2026-01-01',to:'2026-01-12'};
 test('cruce exacto por código normalizado, no anticipa costos y excluye devoluciones',()=>{
  const r=matchSales(costs(),[report([sale('2026-01-01'),sale('2026-01-03',{codigo:'123456789012'}),sale('2026-01-05',{codigo:'1234567890123'}),sale('2026-01-10'),sale('2026-01-11',{codigo:'9999999999999'}),sale('2026-01-12',{codigo:''}),sale('2026-01-12',{cantidad:-2})])],opts);
  assert.equal(r.total.movements,6);assert.equal(r.total.units,12);assert.equal(r.total.matched,2);assert.equal(r.total.matchedUnits,4);assert.equal(r.total.noPrior,2);assert.equal(r.total.unknownProduct,1);assert.equal(r.total.unknownCode,1);assert.equal(r.total.excluded,1);
- assert.equal(r.total.estimatedCost,2904);assert.equal(r.total.revenue,3800);assert.equal(r.total.margin,896);assert.equal(r.labs.length,1);
+ assert.equal(r.total.estimatedCost,2904);assert.equal(r.total.paid,3600);assert.equal(r.total.margin,896);assert.equal(r.total.refund,200);assert.equal(r.total.adjustedCost,2704);assert.equal(r.total.discount,400);assert.equal(r.total.gross,4000);assert.equal(r.labs.length,1);
 });
 test('sin descuento o reintegro informado hay costo pero no hay margen; cero explícito es válido',()=>{
  const r=matchSales(costs(),[report([sale('2026-01-02',{reembolsoConIva:null}),sale('2026-01-03',{descuento:null}),sale('2026-01-04',{descuento:0,reembolsoConIva:0}),sale('2026-01-05',{pvp:0})])],opts);
- assert.equal(r.total.matched,4);assert.equal(r.total.complete,1);assert.equal(r.total.estimatedCost,4840);assert.equal(r.total.comparableCost,1210);assert.equal(r.total.revenue,2000);assert.equal(r.total.margin,790);
+ assert.equal(r.total.matched,4);assert.equal(r.total.complete,1);assert.equal(r.total.estimatedCost,4840);assert.equal(r.total.comparableCost,1210);assert.equal(r.total.paid,2000);assert.equal(r.total.margin,790);
 });
 test('rechaza otra farmacia, informes duplicados y movimientos compactados',()=>{
  assert.throws(()=>matchSales(costs(),[report([sale('2026-01-03')],{farmacia:'Otra'})],opts));
@@ -36,4 +36,14 @@ test('rechaza otra farmacia, informes duplicados y movimientos compactados',()=>
 });
 test('ignora movimientos posteriores a la fecha final del CSV',()=>{
  const r=matchSales(costs(),[report([sale('2026-01-12'),sale('2026-01-13')])],opts);assert.equal(r.total.movements,1);
+});
+
+test('la ganancia no cambia, el margen se calcula sobre el pago y la NC no se multiplica',()=>{
+ const r=matchSales(costs(),[report([sale('2026-01-03',{cantidad:2,pvp:1000,descuento:600,reembolsoConIva:300,porcentajeDescuento:30})])],opts);
+ const t=r.total;assert.equal(t.gross,2000);assert.equal(t.discount,600);assert.equal(t.paid,1400);assert.equal(t.comparableCost,1210);assert.equal(t.refund,300);assert.equal(t.adjustedCost,910);assert.equal(t.margin,490);assert.equal(100*t.margin/t.paid,35);assert.equal(t.rateMismatch,0);assert.equal(t.maxAge,1);assert.equal(r.products[0].details[0].costDate,'2026-01-02');
+});
+test('identifica antigüedad, costos ajustados negativos, pago cero y discordancia de tasa',()=>{
+ const d=parse([header,line('A','02/01/2026','2','1.000,00'),line('B','15/02/2026','1','100,00','MESA','1234567890123')].join('\n'));
+ const r=matchSales(d,[report([sale('2026-02-15',{descuento:2000,reembolsoConIva:2500,porcentajeDescuento:10})],{mes:'2026-02'})],{...opts,to:'2026-02-15'});
+ const t=r.total;assert.equal(t.old,1);assert.equal(t.maxAge,44);assert.equal(t.refundOverDiscount,1);assert.equal(t.negativeCost,1);assert.equal(t.zeroPaid,1);assert.equal(t.rateMismatch,1);assert.equal(t.paid,0);assert.equal(t.adjustedCost,-1290);assert.equal(t.margin,1290);
 });
