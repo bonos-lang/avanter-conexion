@@ -33,7 +33,7 @@ function parse(text){
 function asOf(product,cutoff){let units=0,cents=0,last=null;for(const [date,day] of product.days){if(date>cutoff)break;units+=day.qty;cents+=day.cents;last={date,net:day.cents/100/day.qty,gross:day.cents/100/day.qty*1.21};}return last?{...last,units,weightedNet:cents/100/units,weightedGross:cents/100/units*1.21}:null;}
 const finite=v=>typeof v==='number'&&Number.isFinite(v);
 const cents=v=>Math.round(v*100)/100;
-const blank=()=>({movements:0,units:0,matched:0,matchedUnits:0,complete:0,completeUnits:0,unknownCode:0,unknownProduct:0,noPrior:0,old:0,estimatedCost:0,comparableCost:0,revenue:0,margin:0,excluded:0});
+const blank=()=>({movements:0,units:0,matched:0,matchedUnits:0,complete:0,completeUnits:0,unknownCode:0,unknownProduct:0,noPrior:0,old:0,ageUnits:0,maxAge:0,estimatedCost:0,comparableCost:0,gross:0,discount:0,paid:0,refund:0,adjustedCost:0,margin:0,excluded:0,refundOverDiscount:0,negativeCost:0,zeroPaid:0,rateMismatch:0});
 function mesaName(name){return /\bMESA\b/i.test(String(name||''));}
 function matchSales(data,reports,{accountId,from,to}){
  if(!accountId||accountId==='todos'||!/^2026-\d{2}-\d{2}$/.test(from)||!/^2026-\d{2}-\d{2}$/.test(to)||from>to||to>data.max)throw Error('Rango de cruce no válido.');
@@ -50,15 +50,26 @@ function matchSales(data,reports,{accountId,from,to}){
    const raw=String(m.codigo??'').trim(),code=barcode(raw),lab=String(report.nombre||report.laboratorio),name=String(m.producto||'Sin descripción')+' '+String(m.presentacion||'');
    const productKey=JSON.stringify([report.laboratorio,code||raw||name]);
    if(!byLab.has(report.laboratorio))byLab.set(report.laboratorio,{...blank(),name:lab});
-   if(!byProduct.has(productKey))byProduct.set(productKey,{...blank(),name,lab,code:raw});
+   if(!byProduct.has(productKey))byProduct.set(productKey,{...blank(),name,lab,code:raw,details:[]});
    const gs=[total,byLab.get(report.laboratorio),byProduct.get(productKey)],product=code&&data.products.get(code),cost=product&&asOf(product,m.fecha);
-   for(const g of gs){g.movements++;g.units+=m.cantidad;}
-   if(!cost){const k=!code?'unknownCode':!product?'unknownProduct':'noPrior';for(const g of gs)g[k]++;continue;}
-   const amount=cents(cost.gross*m.cantidad),age=(Date.parse(m.fecha)-Date.parse(cost.date))/86400000;
    const gross=finite(m.pvp)&&m.pvp>0?cents(m.pvp*m.cantidad):null;
-   const valid=gross!==null&&finite(m.descuento)&&m.descuento>=0&&m.descuento<=gross&&finite(m.reembolsoConIva)&&m.reembolsoConIva>=0;
-   const revenue=valid?cents(gross-m.descuento+m.reembolsoConIva):null;
-   for(const g of gs){g.matched++;g.matchedUnits+=m.cantidad;g.estimatedCost+=amount;if(age>30)g.old++;if(valid){g.complete++;g.completeUnits+=m.cantidad;g.comparableCost+=amount;g.revenue+=revenue;g.margin+=cents(revenue-amount);}}
+   const discount=gross!==null&&finite(m.descuento)&&m.descuento>=0&&m.descuento<=gross?cents(m.descuento):null;
+   const paid=discount===null?null:cents(gross-discount);
+   const refund=finite(m.reembolsoConIva)&&m.reembolsoConIva>=0?cents(m.reembolsoConIva):null;
+   const rateMismatch=discount!==null&&finite(m.porcentajeDescuento)&&m.porcentajeDescuento>=0&&m.porcentajeDescuento<=100&&Math.abs(discount-cents(gross*m.porcentajeDescuento/100))>Math.max(0.02,m.cantidad*0.01)+1e-8;
+   const amount=cost?cents(cost.gross*m.cantidad):null,age=cost?(Date.parse(m.fecha)-Date.parse(cost.date))/86400000:null;
+   const valid=!!cost&&paid!==null&&refund!==null,adjusted=valid?cents(amount-refund):null,margin=valid?cents(paid-adjusted):null;
+   const flags=[];
+   for(const g of gs){g.movements++;g.units+=m.cantidad;if(rateMismatch)g.rateMismatch++;}
+   if(!cost){const k=!code?'unknownCode':!product?'unknownProduct':'noPrior';for(const g of gs)g[k]++;flags.push(!code?'Código inválido':!product?'Sin compras válidas':'Sin compra previa');}
+   else for(const g of gs){g.matched++;g.matchedUnits+=m.cantidad;g.estimatedCost=cents(g.estimatedCost+amount);g.ageUnits+=age*m.cantidad;g.maxAge=Math.max(g.maxAge,age);if(age>30)g.old++;}
+   if(paid===null)flags.push('PVP o descuento inválido');if(refund===null)flags.push('Reintegro no válido');
+   if(age!==null&&age>30)flags.push('Costo de más de 30 días');if(rateMismatch)flags.push('Descuento no concuerda con tasa');
+   if(valid){
+    for(const g of gs){g.complete++;g.completeUnits+=m.cantidad;for(const [k,v] of Object.entries({comparableCost:amount,gross,discount,paid,refund,adjustedCost:adjusted,margin}))g[k]=cents(g[k]+v);if(refund>discount)g.refundOverDiscount++;if(adjusted<0)g.negativeCost++;if(paid===0)g.zeroPaid++;}
+    if(refund>discount)flags.push('Reintegro mayor al descuento');if(adjusted<0)flags.push('Costo ajustado negativo');if(paid===0)flags.push('Pago del cliente cero');
+   }
+   byProduct.get(productKey).details.push({date:m.fecha,units:m.cantidad,pvp:finite(m.pvp)&&m.pvp>0?m.pvp:null,gross,discount,paid,refund,amount,adjusted,margin,age,costDate:cost?.date||null,flags});
   }
  }
  return {total,labs:[...byLab.values()],products:[...byProduct.values()]};
@@ -66,7 +77,7 @@ function matchSales(data,reports,{accountId,from,to}){
 globalThis.PurchaseCosts={parse,asOf,barcode,matchSales,mesaName};
 if(typeof document==='undefined')return;
 const e=id=>document.getElementById(id),money=value=>value.toLocaleString('es-AR',{style:'currency',currency:'ARS'}),num=value=>value.toLocaleString('es-AR');
-let data=null,offset=0,version=0,matchVersion=0,matchResult=null,matchOffset=0;const page=100;
+let data=null,offset=0,version=0,matchVersion=0,matchResult=null,matchOffset=0,detailProduct=null,detailOffset=0;const page=100;
 function render(){
  const tbody=e('costs-rows');tbody.replaceChildren();if(!data)return;
  const q=e('costs-search').value.trim().toLocaleLowerCase('es-AR'),cutoff=e('costs-date').value;
@@ -86,7 +97,7 @@ for(const id of ['costs-search','costs-date'])e(id).addEventListener('input',()=
 e('costs-prev').addEventListener('click',()=>{offset=Math.max(0,offset-page);render();});e('costs-next').addEventListener('click',()=>{offset+=page;render();});e('costs-clear').addEventListener('click',reset);
 const ratio=(a,b)=>b>0?(100*a/b).toLocaleString('es-AR',{maximumFractionDigits:1})+'%':'—';
 const safeMoney=(v,show)=>show?money(v):'—';
-function clearMatch(){matchVersion++;matchResult=null;matchOffset=0;e('cost-match-output').hidden=true;e('cost-match-status').textContent='';e('cost-match-summary').textContent='';e('cost-match-labs').replaceChildren();e('cost-match-products').replaceChildren();e('cost-match-run').disabled=false;}
+function clearMatch(){matchVersion++;matchResult=null;matchOffset=0;e('cost-match-output').hidden=true;e('cost-match-status').textContent='';e('cost-match-summary').textContent='';e('cost-match-labs').replaceChildren();e('cost-match-products').replaceChildren();e('cost-match-run').disabled=false;detailProduct=null;detailOffset=0;e('cost-match-detail').hidden=true;e('cost-match-detail-rows').replaceChildren();e('cost-match-detail-title').textContent='';e('cost-match-detail-count').textContent='';e('cost-match-copy-status').textContent='';for(const id of ['cost-kpi-paid','cost-kpi-purchase','cost-kpi-refund','cost-kpi-adjusted','cost-kpi-margin','cost-kpi-margin-rate','cost-kpi-coverage'])e(id).textContent='';}
 function setupMatch(){
  clearMatch();e('cost-match-search').value='';e('cost-match-filter').value='all';const select=e('cost-match-account');select.replaceChildren(new Option('Elegir cuenta MESA',''));
  const candidates=accounts.filter(a=>mesaName(a.name));for(const a of candidates)select.add(new Option(a.name,a.id));if(candidates.length===1)select.value=candidates[0].id;
@@ -95,16 +106,30 @@ function setupMatch(){
  e('cost-match-month').value=data.max.slice(0,7);
  if(!candidates.length)e('cost-match-status').textContent='No se encontró una cuenta con MESA en su nombre. Verificá el nombre de la cuenta en Gestión.';
 }
-function addRow(target,values,start){const tr=document.createElement('tr');for(const [i,value] of values.entries()){const td=document.createElement('td');td.textContent=value;if(i>=start)td.className='num';tr.append(td);}target.append(tr);}
-function values(g){return [num(g.units),num(g.matchedUnits),ratio(g.matchedUnits,g.units),num(g.complete),safeMoney(g.estimatedCost,g.matched>0),safeMoney(g.revenue,g.complete>0),safeMoney(g.comparableCost,g.complete>0),safeMoney(g.margin,g.complete>0),g.complete?ratio(g.margin,g.revenue):'—'];}
+function addRow(target,values,start){const tr=document.createElement('tr');for(const [i,value] of values.entries()){const td=document.createElement('td');if(value instanceof HTMLElement)td.append(value);else td.textContent=value;if(i>=start)td.className='num';tr.append(td);}target.append(tr);}
+const fmtDays=v=>num(Math.round(v))+' d';
+const moneyOrDash=v=>v===null?'—':money(v);
+function status(g){const out=[];if(g.complete<g.movements)out.push('Datos parciales');if(g.old)out.push(g.old+' costo >30 d');if(g.refundOverDiscount)out.push(g.refundOverDiscount+' NC > dcto.');if(g.negativeCost)out.push(g.negativeCost+' costo negativo');if(g.zeroPaid)out.push(g.zeroPaid+' pago cero');if(g.rateMismatch)out.push(g.rateMismatch+' tasa discordante');return out.join(' · ')||'—';}
+function renderDetail(){
+ if(!detailProduct)return;const d=detailProduct.details;e('cost-match-detail').hidden=false;e('cost-match-detail-title').textContent='Movimientos · '+detailProduct.name.trim()+' · '+detailProduct.lab;
+ e('cost-match-detail-rows').replaceChildren();for(const m of [...d].sort((a,b)=>a.date.localeCompare(b.date)).slice(detailOffset,detailOffset+page))addRow(e('cost-match-detail-rows'),[m.date,num(m.units),moneyOrDash(m.pvp),moneyOrDash(m.gross),m.gross!==null&&m.discount!==null?ratio(m.discount,m.gross):'—',moneyOrDash(m.discount),moneyOrDash(m.paid),moneyOrDash(m.amount),moneyOrDash(m.refund),m.discount!==null&&m.refund!==null?ratio(m.refund,m.discount):'—',moneyOrDash(m.adjusted),moneyOrDash(m.margin),m.margin!==null&&m.paid!==null?ratio(m.margin,m.paid):'—',m.costDate||'—',m.age!==null?fmtDays(m.age):'—',m.flags.join(' · ')||'—'],1);
+ e('cost-match-detail-count').textContent=num(detailOffset+1)+'–'+num(Math.min(detailOffset+page,d.length))+' de '+num(d.length)+' movimientos';
+ e('cost-match-detail-prev').disabled=detailOffset===0;e('cost-match-detail-next').disabled=detailOffset+page>=d.length;
+}
+function openDetail(g){detailProduct=g;detailOffset=0;renderDetail();e('cost-match-detail').scrollIntoView({block:'start',behavior:'smooth'});}
+function detailButton(g){const b=document.createElement('button');b.type='button';b.className='secondary';b.textContent='Ver movimientos';b.addEventListener('click',()=>openDetail(g));return b;}
+function values(g){const has=g.complete>0;return [num(g.units),num(g.matchedUnits),ratio(g.matchedUnits,g.units),num(g.complete),ratio(g.completeUnits,g.units),has?money(g.gross/g.completeUnits):'—',safeMoney(g.gross,has),has?ratio(g.discount,g.gross):'—',safeMoney(g.discount,has),safeMoney(g.paid,has),safeMoney(g.comparableCost,has),safeMoney(g.refund,has),has?ratio(g.refund,g.discount):'—',safeMoney(g.adjustedCost,has),safeMoney(g.margin,has),has?ratio(g.margin,g.paid):'—',g.matchedUnits?fmtDays(g.ageUnits/g.matchedUnits):'—',g.matchedUnits?fmtDays(g.maxAge):'—',status(g)];}
 function renderMatch(){
  if(!matchResult)return;const t=matchResult.total;
- e('cost-match-summary').textContent=['Movimientos positivos: '+num(t.movements),'Unidades con costo: '+num(t.matchedUnits)+' de '+num(t.units)+' ('+ratio(t.matchedUnits,t.units)+')','Movimientos con costo: '+num(t.matched)+' de '+num(t.movements)+' ('+ratio(t.matched,t.movements)+')','Sin código válido: '+num(t.unknownCode),'Código no comprado: '+num(t.unknownProduct),'Sin compra en o antes de la fecha: '+num(t.noPrior),'Costo con más de 30 días: '+num(t.old),'Movimientos no positivos excluidos: '+num(t.excluded),'Con datos completos para margen: '+num(t.complete)+' de '+num(t.matched),'Margen estimado sobre operaciones completas: '+safeMoney(t.margin,t.complete>0)+' ('+ratio(t.margin,t.revenue)+')'].join(' · ');
+ for(const [id,value] of [['cost-kpi-paid',t.paid],['cost-kpi-purchase',t.comparableCost],['cost-kpi-refund',t.refund],['cost-kpi-adjusted',t.adjustedCost],['cost-kpi-margin',t.margin]])e(id).textContent=safeMoney(value,t.complete>0);
+ e('cost-kpi-margin-rate').textContent=t.complete?ratio(t.margin,t.paid):'—';
+ e('cost-kpi-coverage').textContent=ratio(t.completeUnits,t.units)+' de unidades comparables';
+ e('cost-match-summary').textContent=['Movimientos positivos: '+num(t.movements),'Unidades con costo: '+num(t.matchedUnits)+' de '+num(t.units)+' ('+ratio(t.matchedUnits,t.units)+')','Movimientos con costo: '+num(t.matched)+' de '+num(t.movements)+' ('+ratio(t.matched,t.movements)+')','Sin código válido: '+num(t.unknownCode),'Código no comprado: '+num(t.unknownProduct),'Sin compra en o antes de la fecha: '+num(t.noPrior),'Costo con más de 30 días: '+num(t.old),'Movimientos no positivos excluidos: '+num(t.excluded),'Con datos completos para margen: '+num(t.complete)+' de '+num(t.matched),'Unidades comparables: '+num(t.completeUnits)+' de '+num(t.units)+' ('+ratio(t.completeUnits,t.units)+')','Precio de venta real: '+safeMoney(t.paid,t.complete>0),'Costo compra comparable: '+safeMoney(t.comparableCost,t.complete>0),'Reintegro informado: '+safeMoney(t.refund,t.complete>0),'Costo real estimado: '+safeMoney(t.adjustedCost,t.complete>0),'Ganancia comercial estimada: '+safeMoney(t.margin,t.complete>0)+' ('+ratio(t.margin,t.paid)+')','Reintegros mayores al descuento: '+num(t.refundOverDiscount),'Costo ajustado negativo: '+num(t.negativeCost),'Pago cero: '+num(t.zeroPaid),'Tasa discordante: '+num(t.rateMismatch)].join(' · ');
  e('cost-match-labs').replaceChildren();for(const g of [...matchResult.labs].sort((a,b)=>b.units-a.units))addRow(e('cost-match-labs'),[g.name,...values(g)],1);
- const q=e('cost-match-search').value.trim().toLowerCase(),mode=e('cost-match-filter').value;
- const rows=matchResult.products.filter(g=>(!q||[g.name,g.lab,g.code].some(v=>v.toLowerCase().includes(q)))&&(mode==='all'||mode==='missing'&&g.matched<g.movements||mode==='loss'&&g.complete>0&&g.margin<0)).sort((a,b)=>mode==='loss'?a.margin-b.margin:b.units-a.units);
+ const q=e('cost-match-search').value.trim().toLowerCase(),mode=e('cost-match-filter').value,threshold=Number(e('cost-match-threshold').value||50);
+ const rows=matchResult.products.filter(g=>(!q||[g.name,g.lab,g.code].some(v=>v.toLowerCase().includes(q)))&&(mode==='all'||mode==='missing'&&g.matched<g.movements||mode==='incomplete'&&g.complete<g.movements||mode==='old'&&g.old>0||mode==='anomaly'&&(g.refundOverDiscount||g.negativeCost||g.zeroPaid||g.rateMismatch)||mode==='high'&&g.paid>0&&100*g.margin/g.paid>=threshold||mode==='loss'&&g.complete>0&&g.margin<0)).sort((a,b)=>mode==='loss'?a.margin-b.margin:mode==='high'?b.margin/b.paid-a.margin/a.paid:b.units-a.units);
  matchOffset=Math.min(matchOffset,Math.max(0,Math.floor((rows.length-1)/page)*page));
- e('cost-match-products').replaceChildren();for(const g of rows.slice(matchOffset,matchOffset+page))addRow(e('cost-match-products'),[g.code,g.name,g.lab,...values(g)],3);
+ e('cost-match-products').replaceChildren();for(const g of rows.slice(matchOffset,matchOffset+page))addRow(e('cost-match-products'),[g.code,g.name,g.lab,...values(g),detailButton(g)],3);
  e('cost-match-count').textContent=rows.length?num(matchOffset+1)+'–'+num(Math.min(matchOffset+page,rows.length))+' de '+num(rows.length)+' productos':'Sin productos para estos filtros.';
  e('cost-match-prev').disabled=matchOffset===0;e('cost-match-next').disabled=matchOffset+page>=rows.length;
 }
@@ -131,7 +156,12 @@ async function runMatch(){
  finally{if(token===matchVersion)e('cost-match-run').disabled=false;}
 }
 for(const id of ['cost-match-account','cost-match-month'])e(id).addEventListener('change',clearMatch);
-for(const id of ['cost-match-search','cost-match-filter'])e(id).addEventListener('input',()=>{matchOffset=0;renderMatch();});
+for(const id of ['cost-match-search','cost-match-filter','cost-match-threshold'])e(id).addEventListener('input',()=>{matchOffset=0;renderMatch();});
 e('cost-match-prev').addEventListener('click',()=>{matchOffset=Math.max(0,matchOffset-page);renderMatch();});e('cost-match-next').addEventListener('click',()=>{matchOffset+=page;renderMatch();});e('cost-match-run').addEventListener('click',runMatch);
+e('cost-match-detail-prev').addEventListener('click',()=>{detailOffset=Math.max(0,detailOffset-page);renderDetail();});
+e('cost-match-detail-next').addEventListener('click',()=>{detailOffset+=page;renderDetail();});
+e('cost-match-detail-close').addEventListener('click',()=>{detailProduct=null;e('cost-match-detail').hidden=true;e('cost-match-detail-rows').replaceChildren();});
+e('cost-match-copy').addEventListener('click',async()=>{if(!matchResult)return;const t=matchResult.total;const report=['Rentabilidad MESA · '+e('cost-match-status').textContent,e('cost-match-summary').textContent,'Por laboratorio (solo movimientos completos):',...matchResult.labs.map(g=>[g.name,'unidades '+num(g.units),'comparables '+num(g.completeUnits),'PVP total '+safeMoney(g.gross,g.complete>0),'descuento '+safeMoney(g.discount,g.complete>0),'venta real '+safeMoney(g.paid,g.complete>0),'costo compra '+safeMoney(g.comparableCost,g.complete>0),'reintegro '+safeMoney(g.refund,g.complete>0),'costo real '+safeMoney(g.adjustedCost,g.complete>0),'ganancia '+safeMoney(g.margin,g.complete>0),'margen '+ratio(g.margin,g.paid),'cobertura descuento '+ratio(g.refund,g.discount),'edad máxima '+(g.matchedUnits?fmtDays(g.maxAge):'—'),status(g)].join(' | '))].join('\n');
+try{await navigator.clipboard.writeText(report);e('cost-match-copy-status').textContent='Resumen copiado.';}catch{e('cost-match-copy-status').textContent='No se pudo copiar. Podés seleccionar el resumen y copiarlo manualmente.';}});
 window.PurchaseCostsUI={reset};
 })();
